@@ -21,8 +21,18 @@ if TYPE_CHECKING:
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("spatracker_v2", "delta", "trackcraft3r", "track4world", "traceanything")
-SETTINGS = ("rgb", "rgbd_fixed")
+SETTINGS = ("rgb", "rgbd_fixed", "rgb_box512_dense", "rgb_box704_dense",
+            "rgb_box704_dense_fps30", "rgb_box_all")
 DEFAULT_MOTION_PX = 60
+# Box runs have tens of thousands to over a million tracks; draw at most this many by default.
+DEFAULT_MAX_TRACKS = 3000
+# Loaded runs kept in memory per clip (a dense run of the longest clip takes about 2 GB).
+MAX_LOADED_RUNS = 2
+# All-pixel runs (rgb_box_all) have over a million tracks, about 3.5 GB as float32; a run with more
+# tracks than this keeps a fixed random subset of this size, chosen when it is loaded. Every other
+# run (at most about 220,000 tracks) is loaded whole.
+LOAD_LIMIT = 250_000
+PER_TRACK_KEYS = ("queries", "tracks3d_world", "vis", "tracks2d_orig")
 TRACK_KEYS = (
     "queries", "tracks3d_world", "vis", "tracks2d_orig", "c2w", "intrinsics",
     "frame_idx", "timestamps", "fps", "size", "orig_size",
@@ -127,6 +137,10 @@ class Run:
     geometry: Geometry | None
     non_metric: bool = False
     lidar_scale: float | None = None
+    box: np.ndarray | None = None  # x0, y0, x1, y1 in original pixels for runs on a box crop
+    # For a run loaded as a subset (LOAD_LIMIT): the kept track indices in the file, and the file's count.
+    track_ids: np.ndarray | None = None
+    total_tracks: int = 0
 
     @property
     def label(self):
@@ -151,9 +165,20 @@ class Run:
         if not np.all((times >= 0) & (times < nframes) & (times == np.floor(times))):
             raise ValueError(f"{self.label}: invalid query frame")
         self.query_frames = times.astype(np.intp)
-        active = (self.vis > 0.5) & (np.arange(nframes)[:, None] >= self.query_frames)
-        self.valid3d = active & np.isfinite(self.tracks3d_world).all(axis=-1)
-        self.valid2d = active & np.isfinite(self.tracks2d_orig).all(axis=-1)
+        started = np.arange(nframes)[:, None] >= self.query_frames
+        finite3d = np.isfinite(self.tracks3d_world).all(axis=-1)
+        finite2d = np.isfinite(self.tracks2d_orig).all(axis=-1)
+        active = (self.vis > 0.5) & started
+        self.valid3d = active & finite3d
+        self.valid2d = active & finite2d
+        # Samples the method marks as occluded, at the positions it still predicts for them.
+        hidden = (self.vis <= 0.5) & started
+        self.occluded3d = hidden & finite3d
+        self.occluded2d = hidden & finite2d
+        self.has_occlusion = bool(hidden.any())
+        # A fixed random order of the tracks, used to draw a stable subset of large runs.
+        self.rank = np.empty(ntracks, np.intp)
+        self.rank[np.random.default_rng(0).permutation(ntracks)] = np.arange(ntracks)
         track_ids = np.arange(ntracks)
         anchor = self.tracks2d_orig[self.query_frames, track_ids]
         valid = self.valid2d & self.valid2d[self.query_frames, track_ids]
@@ -170,6 +195,13 @@ class Run:
         points = np.concatenate(samples)
         self.lower, self.upper = points.min(axis=0), points.max(axis=0)
 
+    def limit(self, selected, count):
+        """At most `count` of the selected tracks, always the same ones, so playback does not flicker."""
+        if np.count_nonzero(selected) <= count:
+            return selected
+        cutoff = np.partition(self.rank[selected], count - 1)[count - 1]
+        return selected & (self.rank <= cutoff)
+
     @classmethod
     def load(cls, path):
         log_path = path.with_name("log.json")
@@ -181,14 +213,30 @@ class Run:
         metric = log.get("metric", settings.get("metric", settings.get("metric_scale")))
         result = path.with_name("result.npz")
         geometry = Geometry(**read_arrays(result, GEOMETRY_KEYS)) if result.exists() else None
-        run = cls(path.parents[3].name, setting, geometry=geometry, non_metric=metric is False,
-                  **read_arrays(path, TRACK_KEYS))
+        with np.load(path) as data:
+            total = len(data["queries"])
+            keep = None
+            if total > LOAD_LIMIT:
+                keep = np.sort(np.random.default_rng(0).choice(total, LOAD_LIMIT, replace=False))
+                print(f"{run_label(path)}: keeping a fixed random {LOAD_LIMIT:,} of {total:,} tracks",
+                      file=sys.stderr)
+            arrays = {}
+            for key in TRACK_KEYS:
+                value = data[key]  # one array decompressed at a time, cut to the subset before the next
+                if keep is not None and key in PER_TRACK_KEYS:
+                    value = value[keep] if key == "queries" else value[:, keep]
+                # Dense runs store their large arrays at half precision.
+                arrays[key] = value.astype(np.float32) if value.dtype == np.float16 else value
+                del value
+            box = data["box"] if "box" in data.files else None
+        run = cls(path.parents[3].name, setting, geometry=geometry, non_metric=metric is False, box=box,
+                  track_ids=keep, total_tracks=total, **arrays)
         if run.non_metric:
             clip_path = path.parents[4] / "preprocessed_data" / path.parents[1].name / "clip.npz"
             with np.load(path) as data:
-                ids = np.arange(len(run.queries))
+                ids = np.arange(len(run.queries))  # into the loaded arrays
                 if "track_depth" in data:
-                    depth = data["track_depth"][run.query_frames, ids]
+                    depth = data["track_depth"][run.query_frames, ids if keep is None else keep]
                 else:
                     pose = run.c2w[run.query_frames]
                     relative = run.tracks3d_world[run.query_frames, ids] - pose[:, :3, 3]
@@ -259,6 +307,13 @@ def track_points(run, t, selected=True):
     return run.tracks3d_world[t, mask], run.colors[mask]
 
 
+def occluded_points(run, t, selected=True):
+    """Where the method places the points it marks as occluded, in a darker shade of their color."""
+    mask = run.occluded3d[t] & selected
+    shade = np.rint(0.45 * run.colors[mask] + 0.55 * 80).astype(np.uint8)
+    return run.tracks3d_world[t, mask], shade
+
+
 def trail_edges(positions, valid, t, length, selected=True):
     """Return adjacent visible endpoint pairs and their track IDs in a K-frame window."""
     start = max(0, t + 1 - length)
@@ -272,15 +327,24 @@ def trail_segments(run, t, length, selected=True):
     return points, np.repeat(run.colors[track, None], 2, axis=1)
 
 
-def overlay_image(rgb, run, t, length, dots=True, trails=True, selected=True):
+def overlay_image(rgb, run, t, length, dots=True, trails=True, selected=True, occluded=False):
+    """Visible tracks as filled dots with trails; with `occluded`, occluded ones as hollow circles."""
     image = Image.fromarray(rgb)
     draw = ImageDraw.Draw(image)
     scale = np.asarray(image.size) / run.orig_size
+    if run.box is not None:  # the region the method saw
+        x0, y0, x1, y1 = (np.asarray(run.box, float).reshape(2, 2) * scale).ravel()
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), outline=(255, 255, 255), width=1)
     if trails:
         edges, ids = trail_edges(run.tracks2d_orig, run.valid2d, t, length, selected)
         lines = ((edges + 0.5) * scale - 0.5).reshape(-1, 4)
         for line, i in zip(lines.tolist(), ids):
             draw.line(line, fill=run.palette[i], width=1)
+    if dots and occluded:
+        ids = np.flatnonzero(run.occluded2d[t] & selected)
+        xy = (run.tracks2d_orig[t, ids] + 0.5) * scale - 0.5
+        for (x, y), i in zip(xy.tolist(), ids):
+            draw.ellipse((x - 3, y - 3, x + 3, y + 3), outline=run.palette[i], width=1)
     if dots:
         ids = np.flatnonzero(run.valid2d[t] & selected)
         xy = (run.tracks2d_orig[t, ids] + 0.5) * scale - 0.5
@@ -290,21 +354,25 @@ def overlay_image(rgb, run, t, length, dots=True, trails=True, selected=True):
 
 
 def check_run(run, images):
-    sizes, counts, samples = [], [], []
+    sizes, counts, hidden, samples = [], [], [], []
+    shown = run.limit(np.ones(len(run.queries), bool), DEFAULT_MAX_TRACKS)
     for t in (0, len(run.timestamps) - 1):
         cloud, rgb = point_cloud(run.geometry, t, 2)
         points, colors = track_points(run, t)
-        lines, line_colors = trail_segments(run, t, 10)
+        occluded, shades = occluded_points(run, t)
+        lines, line_colors = trail_segments(run, t, 10, shown)
         frame = images[run.frame_idx[t]]
-        overlay = overlay_image(frame, run, t, 10)
-        for positions, shades in ((cloud, rgb), (points, colors), (lines, line_colors)):
-            if positions.shape != shades.shape or not np.isfinite(positions).all():
+        overlay = overlay_image(frame, run, t, 10, selected=shown, occluded=True)
+        for positions, colors_ in ((cloud, rgb), (points, colors), (lines, line_colors), (occluded, shades)):
+            if positions.shape != colors_.shape or not np.isfinite(positions).all():
                 raise ValueError(f"{run.label}: invalid geometry at frame {t}")
-            samples.append(positions.reshape(-1, 3))
+            if positions is not occluded:  # occluded guesses can be far off; keep them out of the box
+                samples.append(positions.reshape(-1, 3))
         if overlay.shape != frame.shape or overlay.dtype != np.uint8:
             raise ValueError(f"{run.label}: invalid RGB overlay at frame {t}")
         sizes.append(len(cloud))
         counts.append(len(points))
+        hidden.append(len(occluded))
     xyz = np.concatenate(samples)
     if run.lidar_scale is not None:
         xyz *= run.lidar_scale
@@ -318,8 +386,8 @@ def check_run(run, images):
         scale = f"{run.lidar_scale:.4f}"
     unit = "model units" if run.non_metric and run.lidar_scale is None else "m"
     return (f"T={len(run.timestamps)} N={len(run.queries)} cloud={sizes[0]}/{sizes[1]} "
-            f"visible={counts[0]}/{counts[1]} moving(>{DEFAULT_MOTION_PX}px)={moving} "
-            f"scale={scale} bbox(first+last, {unit})={box}")
+            f"visible={counts[0]}/{counts[1]} occluded={hidden[0]}/{hidden[1]} "
+            f"moving(>{DEFAULT_MOTION_PX}px)={moving} scale={scale} bbox(first+last, {unit})={box}")
 
 
 def check_all(root, clips):
@@ -351,6 +419,9 @@ class RunNodes:
         self.tracks = scene.add_point_cloud(
             f"{name}/tracks", EMPTY_POINTS, EMPTY_COLORS, point_shape="circle",
         )
+        self.occluded = scene.add_point_cloud(
+            f"{name}/occluded", EMPTY_POINTS, EMPTY_COLORS, point_shape="diamond",
+        )
         self.trails = scene.add_line_segments(
             f"{name}/trails", EMPTY_POINTS.reshape(0, 2, 3), EMPTY_COLORS.reshape(0, 2, 3),
             thickness=1.5, thickness_units="screen",
@@ -369,19 +440,22 @@ class RunNodes:
         if scale != self.scale:
             self.scale = scale
             # Viser frame scale affects its axes only. Scale each geometry handle.
-            self.cloud.scale = self.tracks.scale = self.trails.scale = scale
+            self.cloud.scale = self.tracks.scale = self.trails.scale = self.occluded.scale = scale
         self.cloud.visible = ui.cloud.value and run.geometry is not None
         self.tracks.visible = ui.tracks.value
+        self.occluded.visible = ui.tracks.value and ui.show_occluded.value
         self.trails.visible = ui.trails.value
         self.camera.visible = ui.frustum.value
         self.cloud.point_size = ui.point_size.value
-        self.tracks.point_size = ui.track_size.value
+        self.tracks.point_size = self.occluded.point_size = ui.track_size.value
         cloud_frame = (t, ui.cloud_stride)
         if self.cloud.visible and self.cloud_frame != cloud_frame:
             self.cloud.points, self.cloud.colors = self.cloud_at(*cloud_frame)
             self.cloud_frame = cloud_frame
         if self.tracks.visible:
             self.tracks.points, self.tracks.colors = track_points(run, t, selected)
+        if self.occluded.visible:
+            self.occluded.points, self.occluded.colors = occluded_points(run, t, selected)
         if self.trails.visible:
             self.trails.points, self.trails.colors = trail_segments(run, t, ui.length.value, selected)
         if self.camera.visible:
@@ -400,7 +474,8 @@ class Viewer:
         self.lock = threading.Condition()
         self.playing = self.closed = False
         self.loaded_clip = self.active_node = None
-        self.nodes = {}
+        self.nodes, self.paths, self.images = {}, {}, {}
+        self.node_count = 0
         server.scene.set_up_direction("-y")
         gui = server.gui
         gui.main_panel.dock_left()
@@ -418,6 +493,8 @@ class Viewer:
             self.only_moving = gui.add_checkbox("Only moving tracks", False)
             self.threshold = gui.add_slider("Motion threshold (original px)", 0, 2400, 1,
                                             DEFAULT_MOTION_PX)
+            self.show_occluded = gui.add_checkbox("Show occluded points", False)
+            self.max_tracks = gui.add_slider("Max tracks shown", 100, 20000, 100, DEFAULT_MAX_TRACKS)
             self.cloud = gui.add_checkbox("Point cloud", True)
             self.tracks = gui.add_checkbox("Tracks", True)
             self.trails = gui.add_checkbox("Trails", True)
@@ -432,7 +509,8 @@ class Viewer:
             self.load_clip(initial_clip)
         for handle in (self.clip, self.method, self.frame, self.cloud, self.tracks,
                        self.trails, self.frustum, self.length, self.stride, self.point_size,
-                       self.track_size, self.align_scale, self.only_moving, self.threshold):
+                       self.track_size, self.align_scale, self.only_moving, self.threshold,
+                       self.show_occluded, self.max_tracks):
             handle.on_update(self.on_change)
         self.play.on_click(self.on_play)
         self.fps.on_update(self.on_fps)
@@ -441,30 +519,42 @@ class Viewer:
         self.worker.start()
 
     def load_clip(self, clip):
-        runs = [Run.load(path) for path in self.clips[clip]]
-        methods = (*METHODS, *sorted({run.method for run in runs} - set(METHODS)))
-        settings = (*SETTINGS, *sorted({run.setting for run in runs} - set(SETTINGS)))
-        runs.sort(key=lambda r: (settings.index(r.setting), methods.index(r.method)))
-        images = load_images(self.root, clip, [run.frame_idx for run in runs])
+        """List the clip's runs. Each run is read when it is first selected (see node_for)."""
+        paths = self.clips[clip]
+        methods = (*METHODS, *sorted({p.parts[-5] for p in paths} - set(METHODS)))
+        settings = (*SETTINGS, *sorted({p.parts[-2] for p in paths} - set(SETTINGS)))
+        paths = sorted(paths, key=lambda p: (settings.index(p.parts[-2]), methods.index(p.parts[-5])))
         with self.server.atomic():
             self.set_playing(False)
             for node in self.nodes.values():
                 node.group.remove()
-            self.active_node = None
-            self.loaded_clip, self.images = clip, images
-            self.nodes = {
-                run.label: RunNodes(self.server.scene, f"/run_{i}", run)
-                for i, run in enumerate(runs)
-            }
+            self.nodes, self.active_node = {}, None
+            self.loaded_clip, self.images = clip, {}
+            self.paths = {run_label(path): path for path in paths}
             previous_method = self.method.value
-            self.method.options = tuple(self.nodes)
-            self.method.value = (previous_method if previous_method in self.nodes else runs[0].label)
-            diagonal = max(np.linalg.norm(r.orig_size) for r in runs)
-            self.threshold.max = max(DEFAULT_MOTION_PX, int(np.ceil(diagonal)))
-            self.threshold.value = min(self.threshold.value, self.threshold.max)
+            self.method.options = tuple(self.paths)
+            self.method.value = (previous_method if previous_method in self.paths else next(iter(self.paths)))
             self.refresh()
         for client in self.server.get_clients().values():
             self.place_camera(client)
+
+    def node_for(self, label):
+        """The scene nodes of a run, reading it on first use and keeping the last few in memory."""
+        node = self.nodes.pop(label, None)
+        if node is None:
+            run = Run.load(self.paths[label])
+            missing = np.setdiff1d(run.frame_idx, np.fromiter(self.images, int, len(self.images)))
+            if len(missing):
+                self.images.update(load_images(self.root, self.loaded_clip, [missing]))
+            node = RunNodes(self.server.scene, f"/run_{self.node_count}", run)
+            self.node_count += 1
+            self.threshold.max = max(DEFAULT_MOTION_PX, int(np.ceil(np.linalg.norm(run.orig_size))))
+            self.threshold.value = min(self.threshold.value, self.threshold.max)
+        self.nodes[label] = node  # most recently used last
+        for old in [key for key in self.nodes if key != label][:-(MAX_LOADED_RUNS - 1) or None]:
+            if self.nodes[old] is not self.active_node:
+                self.nodes.pop(old).group.remove()
+        return node
 
     def on_change(self, event):
         # Programmatic GUI edits call callbacks synchronously. Their caller renders once.
@@ -479,7 +569,15 @@ class Viewer:
                     self.clip.value = self.loaded_clip
                     self.readout.content = f"Could not load clip: {exc}"
             else:
-                self.refresh()
+                try:
+                    self.refresh()
+                except (OSError, ValueError, KeyError) as exc:
+                    print(f"Warning: cannot load {self.method.value}: {exc}", file=sys.stderr)
+                    if self.active_node is not None:
+                        self.method.value = self.active_node.run.label
+                        self.refresh()
+                    self.readout.content = f"Could not load run: {exc}"
+                    return
                 if event.target is self.method or event.target is self.align_scale:
                     for client in self.server.get_clients().values():
                         self.place_camera(client)
@@ -508,26 +606,31 @@ class Viewer:
 
     def refresh(self):
         with self.server.atomic():
-            node = self.nodes[self.method.value]
+            node = self.node_for(self.method.value)
             run = node.run
             t = self.sync_controls(node)
             frame_idx = run.frame_idx[t]
             frame = self.images[frame_idx]
             moving = run.max_motion > self.threshold.value
-            selected = moving if self.only_moving.value else True
+            selected = moving if self.only_moving.value else np.ones(len(moving), bool)
+            selected = run.limit(selected, int(self.max_tracks.value))
             node.update(t, frame, self, selected)
             node.group.visible = True
-            self.image.image = overlay_image(frame, run, t, self.length.value,
-                                             self.tracks.value, self.trails.value, selected)
+            self.image.image = overlay_image(frame, run, t, self.length.value, self.tracks.value,
+                                             self.trails.value, selected, self.show_occluded.value)
             count = np.count_nonzero(run.valid3d[t])
+            occluded = (f"{np.count_nonzero(run.occluded3d[t])} occluded" if run.has_occlusion
+                        else "no occlusion output")
             shown = ""
             if self.only_moving.value:
                 shown = f", {np.count_nonzero(run.valid3d[t] & moving)} after filter"
             scale = run.scale_description(self.align_scale.value)
-            self.readout.content = (
-                f"Frame **{frame_idx}** at **{run.timestamps[t]:.3f} s**  \n"
-                f"{run.label}{scale}: {count} visible, {np.count_nonzero(moving)} moving{shown}"
-            )
+            lines = [f"Frame **{frame_idx}** at **{run.timestamps[t]:.3f} s**",
+                     f"{run.label}{scale}: {count} visible, {occluded}, "
+                     f"{np.count_nonzero(moving)} moving{shown}"]
+            if np.count_nonzero(selected) < len(run.queries):
+                lines.append(f"Drawing {np.count_nonzero(selected)} of {len(run.queries)} tracks")
+            self.readout.content = "  \n".join(lines)
 
     def place_camera(self, client):
         with self.lock, client.atomic():

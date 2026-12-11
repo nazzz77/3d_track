@@ -45,7 +45,7 @@ fi
 
 if [ ! -d "$ROOT/preprocessed_data" ] || ! ls "$ROOT"/*/results > /dev/null 2>&1; then
   echo "preprocessed_data/ or <method>/results/ is missing in $ROOT." >&2
-  echo "Download track3d_data.zip (see README.md) and unzip it in the repository root." >&2
+  echo "Download track3d_fullframe.zip (see README.md) and unzip it in the repository root." >&2
   exit 1
 fi
 
