@@ -3,7 +3,11 @@
 // macOS only. Uses the built-in AVFoundation decoder, so no extra install is needed.
 //
 // Build:  swiftc -O stray_decode.swift -o stray_decode
-// Usage:  stray_decode <rgb.mp4> <out_dir> <width> <height> [jpeg_quality=0.9]
+// Usage:  stray_decode <rgb.mp4> <out_dir> <width> <height> [jpeg_quality=0.9] [x y w h]
+//
+// With x y w h, each frame is first cropped to that rectangle (source pixels, top-left
+// origin), then scaled to width x height; give width = w and height = h for a crop at the
+// source resolution.
 //
 // Writes <out_dir>/000000.jpg, 000001.jpg, ... in presentation order,
 // <out_dir>/pts.txt with one presentation timestamp (seconds) per frame, and
@@ -23,6 +27,18 @@ guard args.count >= 5, let width = Int(args[3]), let height = Int(args[4]) else 
 let inURL = URL(fileURLWithPath: args[1])
 let outDir = URL(fileURLWithPath: args[2], isDirectory: true)
 let quality = args.count > 5 ? (Double(args[5]) ?? 0.9) : 0.9
+var crop: (x: Int, y: Int, w: Int, h: Int)? = nil
+if args.count >= 10 {
+    guard let x = Int(args[6]), let y = Int(args[7]), let w = Int(args[8]), let h = Int(args[9]),
+          x >= 0, y >= 0, w > 0, h > 0 else {
+        FileHandle.standardError.write("crop must be four non-negative integers: x y w h\n".data(using: .utf8)!)
+        exit(1)
+    }
+    crop = (x, y, w, h)
+} else if args.count > 6 {
+    FileHandle.standardError.write("crop needs four values: x y w h\n".data(using: .utf8)!)
+    exit(1)
+}
 try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
 let asset = AVURLAsset(url: inURL)
@@ -66,11 +82,21 @@ while let sample = output.copyNextSampleBuffer() {
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
     let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
     srcSize = (CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer))
-    let ci = CIImage(cvPixelBuffer: pixelBuffer)
+    var ci = CIImage(cvPixelBuffer: pixelBuffer)
+    if let c = crop {
+        guard c.x + c.w <= srcSize.0, c.y + c.h <= srcSize.1 else {
+            FileHandle.standardError.write("crop \(c) is outside the \(srcSize.0)x\(srcSize.1) frame\n".data(using: .utf8)!)
+            exit(1)
+        }
+        // Core Image puts the origin at the bottom left, so flip the top-left crop rectangle.
+        let rect = CGRect(x: c.x, y: srcSize.1 - c.y - c.h, width: c.w, height: c.h)
+        ci = ci.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
     let sx = CGFloat(width) / ci.extent.width
     let sy = CGFloat(height) / ci.extent.height
     // Lanczos downscaling; aspect ratio of 1920x1440 and 960x720 is identical (4:3).
-    let scaled = ci.applyingFilter("CILanczosScaleTransform", parameters: [
+    // A crop at the source resolution is not resampled at all.
+    let scaled = (sx == 1 && sy == 1) ? ci : ci.applyingFilter("CILanczosScaleTransform", parameters: [
         kCIInputScaleKey: sy,
         kCIInputAspectRatioKey: sx / sy,
     ])

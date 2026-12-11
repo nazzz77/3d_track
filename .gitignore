@@ -3,7 +3,10 @@ raw_data/
 preprocessed_data/
 */results/
 track3d_data.zip
+track3d_*.zip
 report/
+# Pod session logs (queue, setup and GPU logs copied back from Runpod)
+pod_logs/
 
 # Environments, model checkouts and caches
 .venv/
